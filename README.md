@@ -116,6 +116,7 @@ The selectively disclosed claims to include in the presentation are expressed us
 
 You can find comprehensive examples [here](Tests/EndToEnd/EndToEndTest.swift)
 
+
 ## Presentation Verification
 
 In this case, the SD-JWT is expected to be in Combined Presentation format. Verifier should know the public key of the Issuer and the algorithm used by the Issuer to sign the SD-JWT. Also, if verification includes Key Binding, the Verifier must also know a how the public key of the Holder was included in the SD-JWT and which algorithm the Holder used to sign the Key Binding JWT
@@ -208,6 +209,7 @@ The recreated JSON output
   "exp" : 1883000000
 }
 ```
+
 ## DSL Examples
 
 All examples assume that we have the following claim set

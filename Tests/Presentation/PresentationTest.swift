@@ -162,7 +162,14 @@ final class PresentationTest: XCTestCase {
     )
     
     XCTAssertNotNil(kbJwt)
-    XCTAssertEqual(presentedSdJwt.disclosures.count, 6)
+    // The 6 disclosures counted before, plus the ones of the evidence[0] and
+    // evidence[0].evidence[0] array elements that contain them
+    XCTAssertEqual(presentedSdJwt.disclosures.count, 8)
+
+    // A Verifier can place every presented disclosure (RFC 9901, section 7.1)
+    let presentedClaims = try DisclosuresVerifier(signedSDJWT: presentedSdJwt).verify().recreatedClaims
+    XCTAssertEqual(presentedClaims["evidence"][0]["time"].string, "2012-04-22T11:30Z")
+    XCTAssertEqual(presentedClaims["evidence"][0]["evidence"][0]["time"].string, "it's me!")
     
     let presentedDisclosures = Set(presentedSdJwt.disclosures)
     let visitedDisclosures = Set(visitor.disclosures)
@@ -307,7 +314,15 @@ final class PresentationTest: XCTestCase {
     )
     
     XCTAssertNotNil(kbJwt)
-    XCTAssertEqual(presentedSdJwt.disclosures.count, 8)
+    // The 8 disclosures counted before, plus the ones of the evidence[0], evidence[1]
+    // and evidence[1].the_evidence[0] array elements that contain them
+    XCTAssertEqual(presentedSdJwt.disclosures.count, 11)
+
+    // A Verifier can place every presented disclosure (RFC 9901, section 7.1)
+    let presentedClaims = try DisclosuresVerifier(signedSDJWT: presentedSdJwt).verify().recreatedClaims
+    XCTAssertEqual(presentedClaims["evidence"][0]["time"].string, "2012-04-22T11:30Z")
+    XCTAssertEqual(presentedClaims["evidence"][1]["method"].string, "pipp")
+    XCTAssertEqual(presentedClaims["evidence"][1]["the_evidence"][0]["time"].string, "it's me!")
     
     let presentedDisclosures = Set(presentedSdJwt.disclosures)
     let visitedDisclosures = Set(visitor.disclosures)

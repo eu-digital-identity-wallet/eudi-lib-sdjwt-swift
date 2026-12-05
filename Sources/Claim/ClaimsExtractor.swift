@@ -35,6 +35,11 @@ public class ClaimExtractor {
   
   // MARK: - Methods
   
+  /// Recreates the claims of an SD-JWT payload as RFC 9901, section 7.1, step 3 specifies.
+  ///
+  /// Every `_sd` digest and every `{"...": <digest>}` array element is looked up in
+  /// `digestsOfDisclosures`, at any depth, including inside the values of disclosures.
+  /// Digests with no matching disclosure are decoys: they are removed (step 3.d).
   @discardableResult
   public func findDigests(
     payload json: JSON,
@@ -45,135 +50,160 @@ public class ClaimExtractor {
     
     var json = json
     json.dictionaryObject?.removeValue(forKey: Keys.sdAlg.rawValue)
-    var foundDigests: [DigestType] = []
     
-    // try to find sd keys on the top level
-    if let sdArray = json[Keys.sd.rawValue].array, !sdArray.isEmpty {
-      var sdArray = sdArray.compactMap(\.string)
-      // try to find matching digests in order to be replaced with the value
-      while true {
-        let (updatedSdArray, foundDigest) = sdArray.findAndRemoveFirst(from: digestsOfDisclosures.compactMap({$0.key}))
-        if let foundDigest,
-           let disclosure = digestsOfDisclosures[foundDigest],
-           let foundDisclosure = disclosure.base64URLDecode()?.objectProperty {
-          json[Keys.sd.rawValue].arrayObject = updatedSdArray
-          
-          // https://www.rfc-editor.org/rfc/rfc9901#section-7.1 step 3.c.ii
-          // Issuance already refuses these names in ClaimRepresentable.checkKeyValidity()
-          guard foundDisclosure.key != Keys.sd.rawValue,
-                foundDisclosure.key != Keys.dots.rawValue else {
-            throw SDJWTVerifierError.invalidDisclosure(disclosures: [disclosure])
-          }
-          
-          guard !json[foundDisclosure.key].exists() else {
-            throw SDJWTVerifierError.nonUniqueDisclosures
-          }
-          
-          json[foundDisclosure.key] = foundDisclosure.value
-          
-          if let disclosure = digestsOfDisclosures[foundDigest] {
-            let currentPath = "/" + (currentPath + [foundDisclosure.key])
-              .map { $0.jsonPointerEscaped() }
-              .joined(separator: "/")
-            visitor?.call(
-              path: .init(
-                path: currentPath
-              ),
-              disclosure: disclosure,
-              value: foundDisclosure.value.string
-            )
-          }
-          foundDigests.append(.object(foundDigest))
-          
-        } else {
-          json.dictionaryObject?.removeValue(forKey: Keys.sd.rawValue)
-          break
-        }
-      }
-    }
-    
-    // Loop through the inner JSON data
-    for (key, subJson): (String, JSON) in json {
-      if !subJson.dictionaryValue.isEmpty {
-        let newPath = currentPath + [key]  // Update the path
-        let foundOnSubJSON = try self.findDigests(
-          payload: subJson,
-          disclosures: disclosures,
-          visitor: visitor,
-          currentPath: newPath // Pass the updated path
-        )
-        
-        // if found swap the disclosed value with the found value
-        foundDigests += foundOnSubJSON.digestsFoundOnPayload
-        json[key] = foundOnSubJSON.recreatedClaims
-      } else if !subJson.arrayValue.isEmpty {
-        for (index, object) in subJson.arrayValue.enumerated() {
-          let newPath = currentPath + [key, "\(index)"] // Update the path for array elements
-          if object[Keys.dots.rawValue].exists() {
-            if let foundDisclosedArrayElement = digestsOfDisclosures[object[Keys.dots].stringValue]?
-              .base64URLDecode()?
-              .arrayProperty {
-              
-              foundDigests.appendOptional(.array(object[Keys.dots].stringValue))
-              
-              // If the object is a json we should further process it and replace
-              // the element with the value found in the disclosure
-              // Example https://www.ietf.org/archive/id/draft-ietf-oauth-selective-disclosure-jwt-05.html#name-example-3-complex-structure
-              if let ifHasNested = try? findDigests(
-                payload: foundDisclosedArrayElement,
-                disclosures: disclosures,
-                visitor: visitor,
-                currentPath: newPath  // Pass the updated path for the nested JSON
-                
-              ), !ifHasNested.digestsFoundOnPayload.isEmpty {
-                foundDigests += ifHasNested.digestsFoundOnPayload
-                json[key].arrayObject?[index] = ifHasNested.recreatedClaims
-                
-              } else if foundDisclosedArrayElement.isPrimitive,
-                        let dislosure = digestsOfDisclosures[object[Keys.dots].stringValue] {
-                let found = foundDisclosedArrayElement
-                json[key].arrayObject?[index] = found
-                
-                visitor?.call(
-                  path: .init(
-                    path: "/" + newPath.map { $0.jsonPointerEscaped() }.joined(separator: "/")
-                  ),
-                  disclosure: dislosure,
-                  value: found.string
-                )
-              }
-            }
-          } else {
-            
-            visitor?.call(
-              path: .init(
-                path: "/" + newPath.map { $0.jsonPointerEscaped() }.joined(separator: "/")
-              )
-            )
-
-            try self.findDigests(
-              payload: object,
-              disclosures: disclosures,
-              visitor: visitor,
-              currentPath: newPath // Pass the updated path
-            )
-          }
-        }
-      } else if subJson.isPrimitive {
-        let newPath = currentPath + [key]
-        visitor?.call(
-          path: .init(
-            path: "/" + newPath.map { $0.jsonPointerEscaped() }.joined(separator: "/")
-          )
-        )
-      }
-    }
+    var state = ExtractionState()
+    let recreatedClaims = try process(json, path: currentPath, visitor: visitor, state: &state)
     
     return (
-      foundDigests,
-      json,
+      state.foundDigests,
+      recreatedClaims,
       visitor?.disclosuresPerClaimPath
     )
+  }
+  
+  // MARK: - Processing
+  
+  private struct ExtractionState {
+    var foundDigests: [DigestType] = []
+    var usedDigests: Set<DisclosureDigest> = []
+  }
+  
+  private func process(
+    _ json: JSON,
+    path: [String],
+    visitor: ClaimVisitor?,
+    state: inout ExtractionState
+  ) throws -> JSON {
+    switch json.type {
+    case .dictionary where !json.dictionaryValue.isEmpty:
+      return try processObject(json.dictionaryValue, path: path, visitor: visitor, state: &state)
+    case .array where !json.arrayValue.isEmpty:
+      return try processArray(json.arrayValue, path: path, visitor: visitor, state: &state)
+    default:
+      if json.isPrimitive, !path.isEmpty {
+        visitor?.call(path: .init(path: pointer(path)))
+      }
+      return json
+    }
+  }
+  
+  /// RFC 9901, section 7.1, step 3.c: an object's `_sd` digests.
+  private func processObject(
+    _ object: [String: JSON],
+    path: [String],
+    visitor: ClaimVisitor?,
+    state: inout ExtractionState
+  ) throws -> JSON {
+    var object = object
+    
+    if let sd = object.removeValue(forKey: Keys.sd.rawValue) {
+      for digest in sd.arrayValue.compactMap(\.string) {
+        guard let disclosure = try use(digest, state: &state) else {
+          continue
+        }
+        
+        // Step 3.c.ii.1: an object property disclosure is [salt, name, value]
+        guard let element = disclosure.base64URLDecode().map({ JSON(parseJSON: $0).arrayValue }),
+              element.count == DigestType.object(digest).components,
+              let key = element[1].string else {
+          throw SDJWTVerifierError.invalidDisclosure(disclosures: [disclosure])
+        }
+        
+        // Step 3.c.ii.2: the claim name must not be _sd or ...
+        // Issuance already refuses these names in ClaimRepresentable.checkKeyValidity()
+        guard key != Keys.sd.rawValue, key != Keys.dots.rawValue else {
+          throw SDJWTVerifierError.invalidDisclosure(disclosures: [disclosure])
+        }
+        
+        // Step 3.c.ii.3: the claim name must not already exist at this level
+        guard object[key] == nil else {
+          throw SDJWTVerifierError.nonUniqueDisclosures
+        }
+        
+        visitor?.call(
+          path: .init(path: pointer(path + [key])),
+          disclosure: disclosure,
+          value: element[2].string
+        )
+        state.foundDigests.append(.object(digest))
+        object[key] = element[2]
+      }
+    }
+    
+    // Step 3.c.ii.4: process the values, including the ones just disclosed, recursively
+    for key in object.keys.sorted() {
+      object[key] = try process(object[key]!, path: path + [key], visitor: visitor, state: &state)
+    }
+    
+    return JSON(object)
+  }
+  
+  /// RFC 9901, section 7.1, step 3.c.iii and step 3.d: `{"...": <digest>}` array elements.
+  private func processArray(
+    _ array: [JSON],
+    path: [String],
+    visitor: ClaimVisitor?,
+    state: inout ExtractionState
+  ) throws -> JSON {
+    var result: [JSON] = []
+    
+    for element in array {
+      // Paths point into the recreated array, so they skip removed decoys
+      let elementPath = path + [String(result.count)]
+      
+      guard let digest = element.arrayElementDigest else {
+        visitor?.call(path: .init(path: pointer(elementPath)))
+        result.append(try process(element, path: elementPath, visitor: visitor, state: &state))
+        continue
+      }
+      
+      // Step 3.d: a digest with no disclosure is a decoy and its element is removed
+      guard let disclosure = try use(digest, state: &state) else {
+        continue
+      }
+      
+      // Step 3.c.iii.1: an array element disclosure is [salt, value]
+      guard let disclosed = disclosure.base64URLDecode().map({ JSON(parseJSON: $0).arrayValue }),
+            disclosed.count == DigestType.array(digest).components else {
+        throw SDJWTVerifierError.invalidDisclosure(disclosures: [disclosure])
+      }
+      
+      visitor?.call(
+        path: .init(path: pointer(elementPath)),
+        disclosure: disclosure,
+        value: disclosed[1].string
+      )
+      state.foundDigests.append(.array(digest))
+      
+      // Step 3.c.iii.2 and 3.c.iii.3: replace the element with the value, processed recursively
+      result.append(try process(disclosed[1], path: elementPath, visitor: visitor, state: &state))
+    }
+    
+    return JSON(result)
+  }
+  
+  /// Returns the disclosure for `digest`, or nil for a decoy digest.
+  /// Step 3.c.i: a digest may be used only once.
+  private func use(_ digest: DisclosureDigest, state: inout ExtractionState) throws -> Disclosure? {
+    guard let disclosure = digestsOfDisclosures[digest] else {
+      return nil
+    }
+    guard state.usedDigests.insert(digest).inserted else {
+      throw SDJWTVerifierError.nonUniqueDisclosureDigests
+    }
+    return disclosure
+  }
+  
+  private func pointer(_ path: [String]) -> String {
+    "/" + path.map { $0.jsonPointerEscaped() }.joined(separator: "/")
+  }
+}
+
+fileprivate extension JSON {
+  /// The digest of a `{"...": <digest>}` array element (RFC 9901, section 4.2.4.2).
+  var arrayElementDigest: DisclosureDigest? {
+    guard let object = dictionary, object.count == 1 else { return nil }
+    return object[Keys.dots.rawValue]?.string
   }
 }
 

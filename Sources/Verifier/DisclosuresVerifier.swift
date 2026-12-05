@@ -108,6 +108,16 @@ public final class DisclosuresVerifier: VerifierProtocol {
     }
     // Find the common elements
     let commonElements = setOfCollectedDigests.intersection(setOfDisclosuresDigests)
+
+    // https://www.rfc-editor.org/rfc/rfc9901#section-7.1 step 5:
+    // every disclosure must be referenced by a digest in the payload or in another disclosure
+    let unreferencedDigests = setOfDisclosuresDigests.subtracting(commonElements)
+    guard unreferencedDigests.isEmpty else {
+      throw SDJWTVerifierError.missingDigests(
+        disclosures: unreferencedDigests.compactMap { digestsOfDisclosuresDict[$0] }
+      )
+    }
+
     return try dictionaryOfCommonElements(commonElements)
   }
 
